@@ -144,6 +144,8 @@ for k, v in dict(NAVY=NAVY, NAVY2=NAVY2, TEAL=TEAL, AMBER=AMBER, CORAL=CORAL, FO
     CSS = CSS.replace(f"%{k}%", v)
 st.markdown(CSS, unsafe_allow_html=True)
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 PORT_COORDS = {
     "Paradip": (20.26, 86.67), "Visakhapatnam": (17.69, 83.29), "Haldia": (22.03, 88.10),
     "Mundra": (22.74, 69.70), "Kandla": (23.03, 70.22), "Krishnapatnam": (14.25, 80.12),
@@ -157,7 +159,7 @@ RATE_T, DELAY_T = "target_logret_7d", "expected_delay_days"
 # ---------------------------------------------------------------------------
 @st.cache_resource(show_spinner="First launch: training forecast models (about 15 seconds)...")
 def load_models():
-    paths = {t: os.path.join("models", f"{t}_best.joblib") for t in (RATE_T, DELAY_T)}
+    paths = {t: os.path.join(BASE_DIR, "models", f"{t}_best.joblib") for t in (RATE_T, DELAY_T)}
 
     def _load():
         return {t: joblib.load(p) for t, p in paths.items()}
@@ -173,30 +175,37 @@ def load_models():
 
 @st.cache_data
 def load_data():
-    df = pd.read_csv("sanchay_ml_features_v3.csv", parse_dates=["date"])
+    df = pd.read_csv(os.path.join(BASE_DIR, "sanchay_ml_features_v3.csv"), parse_dates=["date"])
     return df.sort_values(["date", "port_name"]).reset_index(drop=True)
 
 
 @st.cache_data
 def load_csv(path):
-    return pd.read_csv(path) if os.path.exists(path) else pd.DataFrame()
+    full_path = path if os.path.isabs(path) else os.path.join(BASE_DIR, path)
+    return pd.read_csv(full_path) if os.path.exists(full_path) else pd.DataFrame()
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner="Loading YOLOv8s ship detector...")
 def load_yolo():
     candidates = [
-        "best.pt",
-        os.path.join("models", "best.pt"),
-        os.path.join("weights", "best.pt"),
+        os.path.join(BASE_DIR, "best.pt"),
+        os.path.join(BASE_DIR, "models", "best.pt"),
+        os.path.join(BASE_DIR, "weights", "best.pt"),
     ]
     weights_path = next((p for p in candidates if os.path.exists(p)), None)
     if weights_path is None:
-        return None
+        return None, f"best.pt not found in: {candidates}"
+
+    size_bytes = os.path.getsize(weights_path)
+    if size_bytes < 100_000:
+        return None, f"best.pt looks incomplete or is a Git LFS pointer ({size_bytes} bytes)."
+
     try:
         from ultralytics import YOLO
-        return YOLO(weights_path)
-    except Exception:
-        return None
+        model = YOLO(weights_path)
+        return model, None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
 
 
 def solve(fc, demand, spot, fwd, relief):
@@ -212,7 +221,7 @@ bundles = load_models()
 df_all = load_data()
 metrics_df = load_csv("metrics_comparison.csv")
 train_curve = load_csv("results.csv")
-yolo_model = load_yolo()
+yolo_model, yolo_err = load_yolo()
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +464,7 @@ with tab_plan:
 # Ship detection
 # ---------------------------------------------------------------------------
 with tab_cv:
-    if not train_curve.empty:
+    if not train_curve.empty and {"metrics/precision(B)", "metrics/recall(B)", "metrics/mAP50(B)", "metrics/mAP50-95(B)", "epoch"} <= set(train_curve.columns):
         last = train_curve.iloc[-1]
         m = st.columns(4)
         with m[0]: kpi("Precision", f"{last['metrics/precision(B)']:.1%}", "Detections that are real ships")
@@ -466,17 +475,19 @@ with tab_cv:
     left, right = st.columns([3, 2], gap="large")
     with left:
         st.markdown("#### Check an image")
+        if yolo_model is None and yolo_err:
+            st.warning(f"Ship detector unavailable: {yolo_err}")
         img = st.file_uploader("Satellite or Google Earth image (JPG or PNG)", type=["jpg", "jpeg", "png"], key="cv_image_uploader")
         if img is None:
             st.info("Upload an image to count ships in it.")
         elif yolo_model is None:
-            st.warning("The ship detector is unavailable. Add best.pt next to app.py and install ultralytics.")
+            st.warning("Add a valid best.pt weight file next to app.py and reboot the app.")
         else:
             with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(img.name)[1] or ".jpg") as tmp:
                 tmp.write(img.getbuffer())
             try:
                 with st.spinner("Detecting ships..."):
-                    res = yolo_model.predict(source=tmp.name, conf=0.35, iou=0.5, imgsz=768, verbose=False)[0]
+                    res = yolo_model.predict(source=tmp.name, conf=0.35, iou=0.5, imgsz=768, device="cpu", verbose=False)[0]
                 n = len(res.boxes) if res.boxes is not None else 0
                 conf = float(res.boxes.conf.cpu().numpy().mean()) if n else 0.0
                 st.image(res.plot()[:, :, ::-1], caption=f"{n} ships detected", width="stretch")
@@ -486,11 +497,12 @@ with tab_cv:
             finally:
                 os.remove(tmp.name)
     with right:
-        if not train_curve.empty:
+        if not train_curve.empty and "epoch" in train_curve.columns:
             fig = go.Figure()
             for col, name, colr in [("metrics/precision(B)", "Precision", NAVY2), ("metrics/recall(B)", "Recall", AMBER),
                                     ("metrics/mAP50(B)", "mAP50", TEAL)]:
-                fig.add_scatter(x=train_curve["epoch"], y=train_curve[col], name=name, mode="lines+markers", line=dict(color=colr))
+                if col in train_curve.columns:
+                    fig.add_scatter(x=train_curve["epoch"], y=train_curve[col], name=name, mode="lines+markers", line=dict(color=colr))
             fig.update_yaxes(range=[0.5, 0.9])
             show(style(fig, 360, "Training progress by epoch"))
             st.caption("Metrics were still rising at epoch 15, so more training epochs should improve detection further.")
